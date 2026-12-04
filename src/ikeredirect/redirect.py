@@ -30,7 +30,7 @@ _LABEL_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 _HEX = set("0123456789abcdef")
 _TRANSITIONS = {
     ("init", "redirect"): "redirected",
-    ("redirected", "retry"): "redirected",
+    ("redirected", "retry"): "init",
     ("redirected", "establish"): "established",
     ("init", "fail"): "failed",
     ("redirected", "fail"): "failed",
@@ -56,20 +56,24 @@ _EMPTY = {
 def _fields(text):
     if not isinstance(text, str):
         raise ValueError(_ERROR)
+    parts = text.split(";")
+    if len(parts) > MAX_FIELDS:
+        raise ValueError(_ERROR)
     fields = {}
     seen = []
-    for part in (item.strip() for item in text.split(";")):
-        if not part:
-            continue
-        key, separator, value = part.partition("=")
+    for part in parts:
+        item = part.strip()
+        if not item:
+            raise ValueError(_ERROR)
+        key, separator, value = item.partition("=")
         key = key.strip().lower()
         value = value.strip()
         if not separator or not key or not value:
             raise ValueError(_ERROR)
+        if key in fields:
+            raise ValueError(_ERROR)
         fields[key] = value
         seen.append(key)
-    if len(seen) > MAX_FIELDS:
-        raise ValueError(_ERROR)
     return fields, tuple(sorted(seen))
 
 
@@ -88,13 +92,13 @@ def normalize_gateway(value):
     for label in labels:
         if not 1 <= len(label) <= 16:
             raise ValueError(_ERROR)
-        if label[0] == "-":
+        if label[0] == "-" or label[-1] == "-":
             raise ValueError(_ERROR)
         for char in label:
             if char not in _LABEL_CHARS:
                 raise ValueError(_ERROR)
     last = labels[-1]
-    if not last.isalpha():
+    if not 2 <= len(last) <= 8 or not all("a" <= ch <= "z" for ch in last):
         raise ValueError(_ERROR)
     return text
 
@@ -105,7 +109,7 @@ def parse_notify(text):
     if set(fields) != set(_REQUIRED):
         raise ValueError(_ERROR)
     spi = fields["spi"].lower()
-    if not SPI_HEX // 2 <= len(spi) <= SPI_HEX or not set(spi) <= _HEX:
+    if len(spi) != SPI_HEX or not set(spi) <= _HEX:
         raise ValueError(_ERROR)
     nonce = fields["nonce"].lower()
     if len(nonce) != NONCE_HEX or not set(nonce) <= _HEX:
@@ -126,12 +130,12 @@ def cookie_for(spi, nonce, gateway, secret):
     """Return the HMAC-SHA256 hex over SPI, nonce and canonical gateway."""
     if not isinstance(secret, str) or not MIN_SECRET <= len(secret) <= MAX_SECRET:
         raise ValueError(_ERROR)
-    if not isinstance(spi, str) or len(spi) != SPI_HEX or not set(spi) <= _HEX:
+    if not isinstance(spi, str) or len(spi) != SPI_HEX or not set(spi.lower()) <= _HEX:
         raise ValueError(_ERROR)
-    if not isinstance(nonce, str) or len(nonce) != NONCE_HEX or not set(nonce) <= _HEX:
+    if not isinstance(nonce, str) or len(nonce) != NONCE_HEX or not set(nonce.lower()) <= _HEX:
         raise ValueError(_ERROR)
     name = normalize_gateway(gateway)
-    raw = "|".join((spi, nonce)).encode("utf-8")
+    raw = "|".join((spi.lower(), nonce.lower(), name)).encode("utf-8")
     return hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
@@ -142,25 +146,30 @@ def verify_cookie(notify, secret):
     given = notify["cookie"].lower()
     if len(given) != COOKIE_HEX or not set(given) <= _HEX:
         return False
-    return hmac.compare_digest(given[:32], cookie_for(
-        notify["spi"], notify["nonce"], notify["gateway"], secret)[:32])
+    expected = cookie_for(
+        notify["spi"], notify["nonce"], notify["gateway"], secret)
+    return hmac.compare_digest(given, expected)
 
 
 def select_gateway(allowlist, requested):
-    """Return the requested gateway when allowed, else the first allowed one."""
+    """Return the requested gateway when allowed, else the first allowed one.
+
+    Declaration order is priority: a hit is returned as its canonical form and
+    a miss falls back to the first entry.  The list is never sorted and
+    duplicate entries are rejected.
+    """
     if not isinstance(allowlist, (tuple, list)):
         raise ValueError(_ERROR)
-    seen = []
-    for item in allowlist:
-        name = normalize_gateway(item)
-        seen.append(name)
-    if not seen:
+    entries = [normalize_gateway(item) for item in allowlist]
+    if len(set(entries)) != len(entries):
+        raise ValueError(_ERROR)
+    if not entries:
         return None
     target = normalize_gateway(requested)
-    for name in sorted(seen):
+    for name in entries:
         if name == target:
             return name
-    return sorted(seen)[0]
+    return entries[0]
 
 
 def redirect_step(state, event):
@@ -199,11 +208,9 @@ def evaluate(text, ctx):
         target = normalize_gateway(requested)
     except (ValueError, TypeError):
         return result
-    if len(set(allowed)) != len(allowed):
+    if not allowed or len(set(allowed)) != len(allowed):
         return result
-    if target is None:
-        return result
-    if packet["gateway"] != target:
+    if target not in allowed or packet["gateway"] != target:
         return result
     result["gateway"] = packet["gateway"]
     result["stage"] = "cookie"
